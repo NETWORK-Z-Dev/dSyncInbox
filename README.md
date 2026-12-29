@@ -64,3 +64,14 @@ let inbox = new dSyncInbox({
     await inbox.init();
 ```
 
+## Messenger
+
+The inbox registers `/messenger/send` on Socket.IO. After session validation it calls `inbox.sendMessage(message)`. A test message only looks up the target. For delivery, pass the signed `user_message` with both encrypted envelopes and the recipient's public key in `targetIdentifier`.
+
+The optional `beforeMessage(message, target)` callback runs after validation for signed messages and for authenticated chat lookups. Return `false` to reject the request. If the recipient was missing, the inbox checks again after the callback.
+
+Use a dSyncSql instance with `runTransaction`. A message is saved before the live event goes out. Repeated deliveries with the same sender, recipient and message ID are acknowledged once stored.
+
+Call `inbox.receiveMessage(message)` for a signed message received through another transport. It validates the message, looks up the recipient in the GID table and stores it in the inbox. It returns `false` for invalid messages and unknown recipients.
+
+Call `inbox.close()` to stop the rate limit cleanup timer.

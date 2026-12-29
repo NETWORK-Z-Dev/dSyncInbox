@@ -1,11 +1,8 @@
-import {randomUUID, randomBytes, createHash} from "crypto"
-import DateTools from "@hackthedev/datetools"
+import {randomUUID} from "crypto"
 import AuthTools from "@hackthedev/dsync-auth";
 import Logger from "@hackthedev/terminal-logger"
 
-function generateRandomString() {
-    return (Math.random().toString(36).slice(2)) + (Math.random().toString(36).slice(2))
-}
+const threeDays = 3 * 24 * 60 * 60 * 1000;
 
 function getStringSize(value) {
     return new TextEncoder().encode(String(value)).byteLength / 1024;
@@ -22,6 +19,7 @@ export default class dSyncInbox {
                     isValidated = null,
                     getIdentifier = null,
                     beforeReturn = null,
+                    beforeMessage = null,
                 } = {}) {
 
         this.io = io;
@@ -30,11 +28,11 @@ export default class dSyncInbox {
         this.express = express
         this.auther = dSyncAuth
 
-
         this.userRateLimits = new Map();
         this.isValidated = typeof isValidated === "function" ? isValidated : null;
         this.getIdentifier = typeof getIdentifier === "function" ? getIdentifier : null;
         this.beforeReturn = typeof beforeReturn === "function" ? beforeReturn : null;
+        this.beforeMessage = typeof beforeMessage === "function" ? beforeMessage : null;
 
         if (!isValidated) throw new Error("No isValidated function provided");
         if (!getIdentifier) throw new Error("No getIdentifier function provided");
@@ -152,10 +150,8 @@ export default class dSyncInbox {
         })
 
         this.io.on("connection", async (socket) => {
-            // socket ip
-            var ip = this.getSocketIp(socket);
-
             socket.on("/messenger/hello", async (user, response) => {
+                if (typeof response !== "function") return;
                 if (!await this.validateSocketAuth(user?.sessionId, user?.publicKey, response)) return;
 
                 let userGid = this.signer.generateGid(user?.publicKey);
@@ -215,66 +211,31 @@ export default class dSyncInbox {
                 }
 
                 // join own room to emit messages to
-                if (!await this.targetIsOnline(userGid)) {
-                    socket.join(userGid);
-                }
+                socket.join(userGid);
 
                 response({error: updateError ?? null})
             })
 
             socket.on("/messenger/send", async (user, response) => {
-                if (!await this.validateSocketAuth(user?.sessionId, user?.message?.author?.publicKey, response)) return;
+                if (typeof response !== "function") return;
 
-                if (!user?.message || typeof user?.message !== "object") return response({error: "No message object provided"})
-                if (!user?.message?.type) return response({error: "No message type provided"})
+                let message = user?.message;
+                let publicKey = message?.author?.publicKey;
 
-                if (!user?.message?.author?.publicKey) return response({error: "No public key provided"})
-                if (!user?.message?.targetIdentifier) return response({error: "No target identifier provided"})
+                if (!await this.validateSocketAuth(user?.sessionId, publicKey, response)) return;
 
-                if(getStringSize(user?.message) > 15) return response({ error: "Message too long!" })
-                if(getStringSize(user?.message?.author?.publicKey) > 10) return response({ error: "public key too long!" })
-
-                let targetData = await this.getGidTable(user?.message?.targetIdentifier);
-                let targetProfile = await this.getProfile(targetData?.rowId);
-                let targetPublicKey = targetData?.publicKey;
-
-                if (!targetPublicKey) return response({error: "No public key found of target"})
-
-                let userGid = this.signer.generateGid(user?.message?.author?.publicKey);
-                let targetGid = this.signer.generateGid(targetPublicKey);
-
-                if (!checkUserRateLimit(userGid)) {
-                    return response({
-                        error: "You have been rate limited! Try again later!"
-                    });
+                try {
+                    let result = await this.sendMessage(message);
+                    response(result);
                 }
-
-                // if target is online send it directly to them
-                if (!user?.message?.test) this.emitToGid(targetGid, "/messenger/receive", user.message);
-                if (!user?.message?.test) this.emitToGid(userGid, "/messenger/receive", user.message);
-
-                // temporarily save the message
-                if (!user?.message?.test) {
-                    this.setInboxEntry({
-                        customId: user?.message?.timestamp ?? null,
-                        targetId: targetGid,
-                        type: "messenger_user-message",
-                        data: user.message,
-                        expiresAt: DateTools.getDateFromOffset("3 days").getTime(),
-                        customId: user.message.timestamp
-                    })
+                catch (error) {
+                    Logger.error(error);
+                    response({error: "Couldnt send message"});
                 }
-
-                let targetReturnObj = await this.getTargetReturnObject(targetData);
-                response({
-                    error: null,
-                    target: {
-                        ...targetReturnObj
-                    }
-                })
-            })
+            });
 
             socket.on("/messenger/fetch", async (user, response) => {
+                if (typeof response !== "function") return;
                 if (!await this.validateSocketAuth(user?.sessionId, user?.publicKey, response)) return;
 
                 let userGid = this.signer.generateGid(user?.publicKey);
@@ -328,6 +289,147 @@ export default class dSyncInbox {
         })
     }
 
+    async getMessageTarget(identifier){
+        let account = await this.getGidTable(identifier);
+
+        if(!account?.publicKey) return null;
+        if(account.gid !== this.signer.generateGid(account.publicKey)) return null;
+
+        return account;
+    }
+
+
+    async sendMessage(message){
+        let publicKey = message?.author?.publicKey;
+        let identifier = message?.targetIdentifier;
+
+        if(!publicKey || typeof publicKey !== "string" || publicKey.length > 10000){
+            return {error: "Invalid public key"};
+        }
+
+        if(!identifier || typeof identifier !== "string" || identifier.length > 10000){
+            return {error: "Invalid target"};
+        }
+
+        let gid = this.signer.generateGid(publicKey);
+
+        if(!this.checkUserRateLimit(gid)){
+            return {error: "You have been rate limited! Try again later!"};
+        }
+
+        let target = await this.#processMessage(message, message.test === true);
+        if(!target) return {error: message.test ? "No public key found of target" : "Invalid message"};
+
+        return {
+            error: null,
+            target: await this.getTargetReturnObject(target)
+        };
+    }
+
+
+    async validMessage(message){
+        let key = message?.author?.publicKey;
+
+        if(typeof key !== "string" || !key) return false;
+        if(typeof message?.targetIdentifier !== "string" || !message.targetIdentifier) return false;
+        if(message.type !== "user_message" || message.test || !message.sig) return false;
+
+        if(typeof message.author.home_server !== "string" || !message.author.home_server) return false;
+        if(key.length > 10000 || message.targetIdentifier.length > 10000) return false;
+        if(!Number.isSafeInteger(message.timestamp) || message.messageId !== message.timestamp) return false;
+
+        let age = Date.now() - message.timestamp;
+        if(age > threeDays || age < -5 * 60 * 1000) return false;
+
+        if(Buffer.byteLength(JSON.stringify(message)) > 128 * 1024) return false;
+
+        let authorGid = this.signer.generateGid(key);
+        let targetGid = this.signer.generateGid(message.targetIdentifier);
+
+        if(authorGid !== message.author.gid || targetGid === authorGid) return false;
+
+        for(let gid of [authorGid, targetGid]){
+            let data = message[gid];
+
+            if(typeof data === "string"){
+                try{
+                    data = JSON.parse(data);
+                }
+                catch {
+                    return false;
+                }
+            }
+
+            if(data?.method !== "rsa" || !data.encKey) return false;
+            if(!data.ciphertext || !data.iv || !data.tag) return false;
+        }
+
+        try{
+            return await this.signer.verifyJson(message, key);
+        }
+        catch {
+            return false;
+        }
+    }
+
+
+    async receiveMessage(message){
+        return !!await this.#processMessage(message);
+    }
+
+
+    async #processMessage(message, test = false){
+        if(!test && !await this.validMessage(message)) return false;
+
+        let targetId = test ? message.targetIdentifier : this.signer.generateGid(message.targetIdentifier);
+        let target = await this.getMessageTarget(targetId);
+
+        if(this.beforeMessage){
+            if(await this.beforeMessage(message, target) === false) return false;
+            if(!target) target = await this.getMessageTarget(targetId);
+        }
+
+        // the client looks up the user before starting a chat
+        if(test) return target;
+
+        if(target?.publicKey !== message.targetIdentifier || target.gid !== targetId) return false;
+
+        let customId = `messenger:${targetId}:${message.author.gid}:${message.messageId}`;
+
+        let saved = await this.db.runTransaction(async () => {
+            // if the response timed out we might already have the message
+            await this.db.queryDatabase(
+                "SELECT rowId FROM inbox_gid_table WHERE gid = ? FOR UPDATE",
+                [targetId]
+            );
+
+            let rows = await this.db.queryDatabase(
+                "SELECT id FROM inbox WHERE customId = ? LIMIT 1",
+                [customId]
+            );
+
+            if(rows.length > 0) return false;
+
+            await this.setInboxEntry({
+                targetId,
+                type: "messenger_user-message",
+                customId,
+                data: message,
+                expiresAt: Date.now() + threeDays
+            });
+
+            return true;
+        });
+
+        if(saved){
+            await this.emitToGid(targetId, "/messenger/receive", message);
+            await this.emitToGid(message.author.gid, "/messenger/receive", message);
+        }
+
+        return target;
+    }
+
+
     checkUserRateLimit(userId, limit = 100, windowMs = 5 * 60 * 1000) {
         // this is gonna be temporary as the dynamic rate limit will require more work.
         // since it does exist in dcts, its not a library yet, so i might as well
@@ -337,7 +439,7 @@ export default class dSyncInbox {
         const activeTimestamps = timestamps.filter(timestamp => now - timestamp < windowMs);
 
         if (activeTimestamps.length >= limit) {
-            userRateLimits.set(userId, activeTimestamps);
+            this.userRateLimits.set(userId, activeTimestamps);
             return false;
         }
 
@@ -395,17 +497,10 @@ export default class dSyncInbox {
             return false
         }
 
-        let sessionResult = AuthTools.verifySession(this.auther.authSessions, sessionId, publicKey);
-        let result = sessionResult?.valid ?? false;
+        let session = AuthTools.verifySession(this.auther.authSessions, sessionId, publicKey);
+        if (session?.valid === true) return true;
 
-        if (!result && response) {
-            response({error: "Authentication failed - Result invalid"})
-            return false;
-        } else if (result === true) {
-            return true;
-        }
-
-        response({error: "Authentication failed"})
+        response?.({error: "Authentication failed"});
         return false;
     }
 
@@ -429,11 +524,11 @@ export default class dSyncInbox {
         if (!customId) throw new Error("customId is required for identification!")
 
         return await this.db.queryDatabase(
-            `INSERT INTO inbox (id, targetId, type, data, isRead, customId, expiresAt)
-             VALUES (?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY
+            `INSERT INTO inbox (id, targetId, type, data, isRead, customId, expiresAt, createdAt)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY
             UPDATE
                 isRead = IF(isRead IS NULL, VALUES (isRead), isRead)`,
-            [randomUUID(), targetId, type, JSON.stringify(data, null, 4), isRead, customId, expiresAt]
+            [randomUUID(), targetId, type, JSON.stringify(data), isRead, customId, expiresAt, Date.now()]
         );
     }
 
@@ -571,5 +666,42 @@ export default class dSyncInbox {
         for (const table of tables) {
             await this.db.checkAndCreateTable(table);
         }
+
+        let indexes = await this.db.queryDatabase(
+            "SELECT DISTINCT INDEX_NAME FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = 'inbox'"
+        );
+
+        let missing = {
+            idx_inbox_target: "targetId(100), type(32), isRead",
+            idx_inbox_custom: "customId(200)"
+        };
+
+        for(let index of indexes) delete missing[index.INDEX_NAME];
+
+        for(let [name, columns] of Object.entries(missing)){
+            try{
+                await this.db.queryDatabase(`CREATE INDEX ${name} ON inbox (${columns})`);
+            }
+            catch(error){
+                if(error.code !== "ER_DUP_KEYNAME") throw error;
+            }
+        }
+
+        if(this.timer) return;
+
+        this.timer = setInterval(() => {
+            let cutoff = Date.now() - 5 * 60 * 1000;
+
+            for(let [id, timestamps] of this.userRateLimits){
+                if(timestamps.at(-1) < cutoff) this.userRateLimits.delete(id);
+            }
+        }, 60000);
+
+        this.timer.unref();
+    }
+
+    close(){
+        clearInterval(this.timer);
+        this.timer = null;
     }
 }
