@@ -190,17 +190,16 @@ export default class dSyncInbox {
                     // try updating profile
                     let profileTableResult = await this.updateProfileTable({
                         gid_table_ref: existingProfile?.rowId,
-                        icon: user?.profile?.icon ?? null,
-                        banner: user?.profile?.banner ?? null,
-                        name: user?.profile?.name ?? null,
-                        signature: user?.profile?.signature ?? null,
+                        icon: user.profile.icon,
+                        banner: user.profile.banner,
+                        name: user.profile.name,
+                        signature: user.profile.signature,
                     })
 
                     // show error otherwise
                     if (![0, 1, 2].includes(profileTableResult?.affectedRows)) {
                         Logger.warn("Messenger profile Table insert/update warning!")
-                        console.log(gidTableResult)
-                        updateError = gidTableResult?.error ?? null;
+                        updateError = profileTableResult?.error ?? "Failed to save profile";
                     }
                 }
 
@@ -593,28 +592,27 @@ export default class dSyncInbox {
         return profile[0] ? profile[0] : null;
     }
 
-    async updateProfileTable({
-                             gid_table_ref = null,
-                             name = null,
-                             icon = null,
-                             banner = null,
-                             signature = null,
-                         } = {}) {
+    async updateProfileTable({gid_table_ref, ...profile} = {}) {
         if (!gid_table_ref) return {error: "gid_table_ref missing!"}
 
-        let gidEntryRow = await this.getGidTable(gid_table_ref);
-        if(!gidEntryRow || !gidEntryRow?.rowId) return {error: "Missing gid entry!"}
+        // skip missing fields and clear the ones set to null or an empty string
+        const fields = ["icon", "banner", "signature", "name"].filter(key => profile[key] !== undefined);
+        if (!fields.length) return {affectedRows: 0};
+        const values = fields.map(key => profile[key]);
+        if (values.some(value => value !== null && typeof value !== "string")) {
+            return {error: "Invalid profile field"};
+        }
 
+        const gidEntryRow = await this.getGidTable(gid_table_ref);
+        if (!gidEntryRow?.rowId) return {error: "Missing gid entry!"}
+
+        const assignments = fields.map(key => key + " = VALUES(" + key + ")");
         return await this.db.queryDatabase(
-            `INSERT INTO inbox_profiles (gid_table_ref, icon, banner, signature, name)
-             VALUES (?, ?, ?, ?, ?)
-                 ON DUPLICATE KEY UPDATE
-                                      updatedAt = (UNIX_TIMESTAMP() * 1000),
-                                      name = COALESCE(VALUES(name), name),
-                                      banner = COALESCE(VALUES(banner), banner),
-                                      signature = COALESCE(VALUES(signature), signature),
-                                      icon = COALESCE(VALUES(icon), icon)`,
-            [gid_table_ref, icon, banner, signature, name]
+            `INSERT INTO inbox_profiles (gid_table_ref, ${fields.join(", ")})
+             VALUES (?, ${fields.map(() => "?").join(", ")})
+             ON DUPLICATE KEY UPDATE updatedAt = (UNIX_TIMESTAMP() * 1000),
+                                     ${assignments.join(", ")}`,
+            [gid_table_ref, ...values.map(value => value?.trim() ? value : null)]
         );
     }
 
